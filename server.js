@@ -1,6 +1,5 @@
 const express = require("express");
 const multer = require("multer");
-const nodemailer = require("nodemailer");
 const cors = require("cors");
 const readXlsxFile = require("read-excel-file/node");
 const dotenv = require("dotenv");
@@ -101,11 +100,54 @@ function getAuth() {
   return auth;
 }
 
-// ------------------ SMTP TRANSPORTER ------------------
-function createTransporterSMTP() {
-  return nodemailer.createTransport({
-    service: "gmail",
-    auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS },
+// ------------------ GMAIL API SEND EMAIL FUNCTION ------------------
+async function sendEmailViaGmail(to, subject, message, attachment = null) {
+  const gmail = google.gmail({ version: "v1", auth: getAuth() });
+  
+  const boundary = "foo_bar_baz";
+  const nl = "\n";
+  
+  let emailContent = [
+    `To: ${to}`,
+    `Subject: ${subject}`,
+    "MIME-Version: 1.0",
+    `Content-Type: multipart/mixed; boundary="${boundary}"`,
+    "",
+    `--${boundary}`,
+    "Content-Type: text/plain; charset=UTF-8",
+    "",
+    message,
+  ];
+
+  // Add attachment if exists
+  if (attachment) {
+    const fileData = fs.readFileSync(attachment.path);
+    const base64File = fileData.toString("base64");
+    
+    emailContent.push(
+      `--${boundary}`,
+      `Content-Type: application/octet-stream; name="${attachment.filename}"`,
+      "Content-Transfer-Encoding: base64",
+      `Content-Disposition: attachment; filename="${attachment.filename}"`,
+      "",
+      base64File
+    );
+  }
+
+  emailContent.push(`--${boundary}--`);
+  
+  const email = emailContent.join(nl);
+  const encodedEmail = Buffer.from(email)
+    .toString("base64")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
+
+  await gmail.users.messages.send({
+    userId: "me",
+    requestBody: {
+      raw: encodedEmail,
+    },
   });
 }
 
@@ -114,26 +156,27 @@ app.post("/send-email", upload.single("attachment"), async (req, res) => {
   try {
     const { name, email, subject, message } = req.body;
     const file = req.file;
-    const transporter = createTransporterSMTP();
-    const attachments = file ? [{ filename: file.originalname, path: file.path }] : [];
+    
+    const attachment = file ? { filename: file.originalname, path: file.path } : null;
 
-    await transporter.sendMail({
-      from: process.env.SMTP_USER,
-      to: email,
-      subject,
-      text: message,
-      attachments,
-    });
+    // Send via Gmail API
+    await sendEmailViaGmail(email, subject, message, attachment);
 
     await client`
-  INSERT INTO sent_emails (receiver, subject, message, sent_at)
-  VALUES (${email}, ${subject}, ${message}, to_timestamp(${Date.now()} / 1000.0))
-  RETURNING *
-`;
-
+      INSERT INTO sent_emails (receiver, subject, message, sent_at)
+      VALUES (${email}, ${subject}, ${message}, to_timestamp(${Date.now()} / 1000.0))
+      RETURNING *
+    `;
 
     const savedId = Math.floor(1000000000 + Math.random() * 9000000000).toString();
-    const savedEmail = { id: savedId, From:process.env.SMTP_USER,to:email, subject, message, sent_at: new Date().toISOString(),};
+    const savedEmail = { 
+      id: savedId, 
+      From: process.env.SMTP_USER,
+      to: email, 
+      subject, 
+      message, 
+      sent_at: new Date().toISOString(),
+    };
     await db.collection("sent_emails").doc(savedId.toString()).set(savedEmail);
 
     res.status(200).json({ message: "✅ Email sent successfully!", email: savedEmail });
@@ -156,8 +199,8 @@ app.post("/api/import-emails", upload.single("file"), async (req, res) => {
     const headerRow = rows[0].map((c) => c.toString().toLowerCase());
     const dataRows = headerRow.includes("email") ? rows.slice(1) : rows;
 
-    const transporter = createTransporterSMTP();
     const failedEmails = [];
+    const sentEmails = [];
 
     for (const row of dataRows) {
       let name = null;
@@ -179,20 +222,33 @@ app.post("/api/import-emails", upload.single("file"), async (req, res) => {
       if (!email) continue;
 
       try {
-        // Send email
-        await transporter.sendMail({ from: process.env.SMTP_USER, to: email, subject, text: message });
+        // Send email via Gmail API
+        await sendEmailViaGmail(email, subject, message);
 
-        // Store in Neon (serverless client)
-        const neonResult = await client`
-          INSERT INTO sent_emails (name, email, subject, message, filename)
-          VALUES (${"saif"}, ${email}, ${subject}, ${message}, ${req.file.originalname})
+        // Generate consistent ID
+        const savedId = Math.floor(1000000000 + Math.random() * 9000000000).toString();
+        
+        // Store in Firebase with consistent structure
+        const savedEmail = { 
+          id: savedId, 
+          From: process.env.SMTP_USER,
+          to: email, 
+          receiver: email,
+          subject, 
+          message, 
+          sent_at: new Date().toISOString(),
+          status: 'sent'
+        };
+        
+        await db.collection("sent_emails").doc(savedId).set(savedEmail);
+        sentEmails.push(savedEmail);
+
+        // Store in Neon (optional)
+        await client`
+          INSERT INTO sent_emails (receiver, subject, message)
+          VALUES ( ${email}, ${subject}, ${message})
           RETURNING id
         `;
-
-        // Store in Firebase
-        const savedId = Math.floor(1000000000 + Math.random() * 9000000000).toString();
-        const savedEmail = { id: savedId, From:process.env.SMTP_USER,to:email, subject, message, sent_at: new Date().toISOString(),};
-        await db.collection("sent_emails").doc(savedId.toString()).set(savedEmail);
 
       } catch (err) {
         console.error(`❌ Failed to send/store ${email}:`, err.message || err);
@@ -200,13 +256,16 @@ app.post("/api/import-emails", upload.single("file"), async (req, res) => {
       }
     }
 
-    res.json({ message: "✅ Bulk emails processed", failedEmails });
+    res.json({ 
+      message: `✅ Bulk emails processed - ${sentEmails.length} sent`, 
+      failedEmails,
+      sentCount: sentEmails.length
+    });
   } catch (err) {
     console.error("❌ Bulk import error:", err);
     res.status(500).json({ message: "Failed to send bulk emails" });
   }
 });
-
 
 // --------------- FETCH LAST 30 DAYS EMAILS ---------------
 async function fetchLastMonthEmails() {
